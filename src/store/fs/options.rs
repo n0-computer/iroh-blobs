@@ -153,6 +153,11 @@ pub struct Options {
     pub gc: Option<GcConfig>,
     /// What kind of crash the store stays consistent through.
     pub crash_consistency: CrashConsistency,
+    /// Cache size in bytes for the metadata redb database.
+    ///
+    /// `None` keeps the redb default. A value too small for the workload
+    /// degrades performance. See [#266](https://github.com/n0-computer/iroh-blobs/issues/266).
+    pub meta_cache_size: Option<usize>,
 }
 
 impl Options {
@@ -164,6 +169,7 @@ impl Options {
             batch: BatchOptions::default(),
             gc: None,
             crash_consistency: CrashConsistency::default(),
+            meta_cache_size: None,
         }
     }
 

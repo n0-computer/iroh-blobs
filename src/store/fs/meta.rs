@@ -685,6 +685,7 @@ pub struct Actor {
 impl Actor {
     pub fn new(
         db_path: PathBuf,
+        meta_cache_size: Option<usize>,
         cmds: tokio::sync::mpsc::Receiver<Command>,
         unreferenced: tokio::sync::mpsc::UnboundedSender<(Hash, UnreferencedParts)>,
         paths: Arc<PathOptions>,
@@ -692,7 +693,11 @@ impl Actor {
         syncs_files: bool,
     ) -> Result<Self, ActorError> {
         debug!("creating or opening meta database at {}", db_path.display());
-        let db = match redb::Database::create(db_path) {
+        let mut builder = redb::Database::builder();
+        if let Some(cache_size) = meta_cache_size {
+            builder.set_cache_size(cache_size);
+        }
+        let db = match builder.create(db_path) {
             Ok(db) => db,
             Err(DatabaseError::UpgradeRequired(v)) => {
                 return Err(anyerr!(
@@ -1226,6 +1231,7 @@ mod tests {
         let (unreferenced, _) = tokio::sync::mpsc::unbounded_channel();
         drop(Actor::new(
             db.clone(),
+            None,
             rx,
             unreferenced,
             paths,
