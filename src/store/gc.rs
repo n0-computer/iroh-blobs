@@ -198,6 +198,15 @@ pub type ProtectCb = Arc<
         + 'static,
 >;
 
+/// How a GC run that did not fail ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GcOutcome {
+    /// The run marked and swept.
+    Swept,
+    /// The protect callback aborted the run before the sweep.
+    Aborted,
+}
+
 /// Runs a single mark-and-sweep garbage collection cycle.
 ///
 /// Entering GC captures candidates and roots, freezes HashSeq data, and defers
@@ -219,7 +228,7 @@ pub async fn gc_run_once(
     store: &Store,
     live: &mut HashSet<Hash>,
     protect: Option<&ProtectCb>,
-) -> crate::api::Result<()> {
+) -> crate::api::Result<GcOutcome> {
     debug!(externally_protected = live.len(), "gc: start");
     // Enter returns only after tag mutations are suspended and every captured
     // HashSeq root is frozen. Dropping the guard exits on success/error/cancel.
@@ -247,7 +256,7 @@ pub async fn gc_run_once(
             ProtectOutcome::Continue => {}
             ProtectOutcome::Abort => {
                 info!("abort gc run: protect callback indicated abort");
-                return Ok(());
+                return Ok(GcOutcome::Aborted);
             }
         }
     }
@@ -271,7 +280,7 @@ pub async fn gc_run_once(
     }
     debug!("gc: done");
 
-    Ok(())
+    Ok(GcOutcome::Swept)
 }
 
 /// Runs garbage collection in a loop until the store is gone.
