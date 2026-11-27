@@ -6,6 +6,7 @@ use iroh::{address_lookup::MemoryLookup, protocol::Router, EndpointId};
 use irpc::RpcMessage;
 use n0_future::{task::AbortOnDropHandle, StreamExt};
 use n0_tracing_test::traced_test;
+use range_collections::RangeSet2;
 use tempfile::TempDir;
 use testresult::TestResult;
 use tokio::sync::{mpsc, watch};
@@ -14,6 +15,7 @@ use tracing::info;
 use crate::{
     api::{
         blobs::{Bitfield, BlobStatus},
+        proto::ExportRangesItem,
         RequestError, Store,
     },
     get,
@@ -29,7 +31,9 @@ use crate::{
             FsStore,
         },
         mem::MemStore,
+        readonly_mem::ReadonlyMemStore,
         util::{observer::Combine, tests::create_n0_bao},
+        EXPORT_RANGES_ITEM_SIZE,
     },
     test_net::test_endpoint,
     util::sink::Drain,
@@ -1081,6 +1085,80 @@ async fn test_export_ranges(
     Ok(())
 }
 
+/// Exports `ranges` of `data` and checks each data item.
+///
+/// The items cover exactly the requested ranges, clipped to the size, and hold
+/// the bytes at their offsets. A store splits each range into the fewest items
+/// of at most [`EXPORT_RANGES_ITEM_SIZE`] bytes, also when the range starts or
+/// ends inside an item.
+async fn test_export_ranges_items(
+    store: &Store,
+    hash: Hash,
+    data: &[u8],
+    ranges: RangeSet2<u64>,
+) -> TestResult {
+    let size = data.len() as u64;
+    let clipped = &ranges & &RangeSet2::from(0..size);
+    let mut stream = store.export_ranges(hash, ranges.clone()).stream();
+    let mut covered = RangeSet2::empty();
+    let mut items = 0;
+    while let Some(item) = stream.next().await {
+        let leaf = match item {
+            ExportRangesItem::Size(s) => {
+                assert_eq!(s, size);
+                continue;
+            }
+            ExportRangesItem::Data(leaf) => leaf,
+            ExportRangesItem::Error(cause) => return Err(cause.into()),
+        };
+        let range = leaf.offset..leaf.offset + leaf.data.len() as u64;
+        assert!(
+            (1..=EXPORT_RANGES_ITEM_SIZE).contains(&(range.end - range.start)),
+            "{ranges:?} of {size} bytes: item {range:?}"
+        );
+        assert!(
+            leaf.data[..] == data[range.start as usize..range.end as usize],
+            "{ranges:?} of {size} bytes: wrong data in item {range:?}"
+        );
+        let range = RangeSet2::from(range);
+        assert!(
+            (&covered & &range).is_empty(),
+            "{ranges:?} of {size} bytes: item {range:?} overlaps"
+        );
+        covered |= range;
+        items += 1;
+    }
+    assert_eq!(covered, clipped, "{ranges:?} of {size} bytes");
+    let fewest = clipped
+        .boundaries()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[start, end]| (end - start).div_ceil(EXPORT_RANGES_ITEM_SIZE))
+        .sum::<u64>();
+    assert_eq!(items, fewest, "{ranges:?} of {size} bytes: number of items");
+    Ok(())
+}
+
+/// Ranges that test how a store splits an export of a blob into items.
+///
+/// Most of them start or end inside an item. Some are empty after the store
+/// clips them to `size`.
+fn export_ranges_item_cases(size: u64) -> [RangeSet2<u64>; 9] {
+    let item = EXPORT_RANGES_ITEM_SIZE;
+    [
+        RangeSet2::empty(),
+        RangeSet2::all(),
+        RangeSet2::from(0..1),
+        RangeSet2::from(1..item + 1),
+        RangeSet2::from(item - 1..item + 1),
+        RangeSet2::from(item + 1..),
+        RangeSet2::from(size..size + 10),
+        &RangeSet2::from(0..10) | &RangeSet2::from(2 * item + 5..3 * item + 7),
+        &RangeSet2::from(10..20) | &RangeSet2::from(size + 1..size + 2),
+    ]
+}
+
 #[tokio::test]
 #[traced_test]
 async fn export_ranges_smoke_fs() -> TestResult {
@@ -1109,6 +1187,22 @@ async fn export_ranges_smoke(store: &Store) -> TestResult {
         test_export_ranges(store, hash, &data, (size / 2)..size).await?;
         test_export_ranges(store, hash, &data, (size / 2)..(size + size / 2)).await?;
         test_export_ranges(store, hash, &data, size * 4..size * 5).await?;
+        for ranges in export_ranges_item_cases(size) {
+            test_export_ranges_items(store, hash, &data, ranges).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn export_ranges_items_readonly_mem() -> TestResult {
+    let blobs = INTERESTING_SIZES.map(test_data);
+    let store = ReadonlyMemStore::new(&blobs);
+    for data in &blobs {
+        for ranges in export_ranges_item_cases(data.len() as u64) {
+            test_export_ranges_items(&store, Hash::new(data), data, ranges).await?;
+        }
     }
     Ok(())
 }
