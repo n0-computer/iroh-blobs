@@ -17,4 +17,12 @@ pub(crate) mod util;
 /// Block size used by iroh, 2^4*1024 = 16KiB
 pub const IROH_BLOCK_SIZE: BlockSize = BlockSize::from_chunk_log(4);
 
+/// The size of the [`Data`] items that the stores send for an export of ranges.
+///
+/// A store splits each requested range into items of this size, from the
+/// start of the range. The last item of a range can be shorter.
+///
+/// [`Data`]: crate::api::proto::ExportRangesItem::Data
+pub(crate) const EXPORT_RANGES_ITEM_SIZE: u64 = 1024;
+
 pub use gc::{GcConfig, ProtectCb, ProtectOutcome};

@@ -65,7 +65,7 @@ use crate::{
     store::{
         gc::{run_gc, GcConfig},
         util::{SizeInfo, SparseMemFile, Tag},
-        IROH_BLOCK_SIZE,
+        EXPORT_RANGES_ITEM_SIZE, IROH_BLOCK_SIZE,
     },
     util::temp_tag::{TagDrop, TempTagScope, TempTags},
     BlobFormat, Hash, HashAndFormat,
@@ -794,10 +794,9 @@ async fn export_ranges_impl(
                 format!("missing range: {requested:?}, present: {bitfield:?}"),
             ));
         }
-        let bs = 1024;
         let mut offset = range.start;
         loop {
-            let end: u64 = (offset + bs).min(range.end);
+            let end: u64 = (offset + EXPORT_RANGES_ITEM_SIZE).min(range.end);
             let size = (end - offset) as usize;
             tx.send(
                 Leaf {

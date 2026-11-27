@@ -297,7 +297,7 @@ use crate::{
         },
         gc::run_gc,
         util::{drain, BaoTreeSender, FixedSize, MemOrFile, ValueOrPoisioned},
-        IROH_BLOCK_SIZE,
+        EXPORT_RANGES_ITEM_SIZE, IROH_BLOCK_SIZE,
     },
     util::{
         channel::oneshot,
@@ -2010,10 +2010,9 @@ async fn export_ranges_impl(
                 format!("missing range: {requested:?}, present: {bitfield:?}"),
             ));
         }
-        let bs = 1024;
         let mut offset = range.start;
         loop {
-            let end: u64 = (offset + bs).min(range.end);
+            let end: u64 = (offset + EXPORT_RANGES_ITEM_SIZE).min(range.end);
             let size = (end - offset) as usize;
             let res = data.read_bytes_at(offset, size);
             tx.send(ExportRangesItem::Data(Leaf { offset, data: res? }))
