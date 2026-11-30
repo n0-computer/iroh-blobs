@@ -1632,6 +1632,12 @@ mod tests {
                         .any(|item| matches!(item, ExportRangesItem::Error(_))),
                     "size {size}, ranges {ranges:?}: unexpected error in {items:?}"
                 );
+                assert!(
+                    !items.iter().any(
+                        |item| matches!(item, ExportRangesItem::Data(leaf) if leaf.data.is_empty())
+                    ),
+                    "size {size}, ranges {ranges:?}: empty data in {items:?}"
+                );
                 let mut rules = ExportRangesRules::new(ranges.clone());
                 let Some(last) = items
                     .iter()

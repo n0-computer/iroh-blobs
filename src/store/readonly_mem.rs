@@ -44,7 +44,7 @@ use crate::{
         ApiClient, TempTag,
     },
     protocol::ChunkRangesExt,
-    store::{mem::CompleteStorage, IROH_BLOCK_SIZE},
+    store::{mem::CompleteStorage, EXPORT_RANGES_ITEM_SIZE, IROH_BLOCK_SIZE},
     Hash,
 };
 
@@ -355,10 +355,11 @@ async fn export_ranges_impl(
                 format!("missing range: {requested:?}, present: {bitfield:?}"),
             ));
         }
-        let bs = 1024;
         let mut offset = range.start;
-        loop {
-            let end: u64 = (offset + bs).min(range.end);
+        while offset < range.end {
+            let end: u64 = offset
+                .saturating_add(EXPORT_RANGES_ITEM_SIZE)
+                .min(range.end);
             let size = (end - offset) as usize;
             tx.send(
                 Leaf {
@@ -369,9 +370,6 @@ async fn export_ranges_impl(
             )
             .await?;
             offset = end;
-            if offset >= range.end {
-                break;
-            }
         }
     }
     Ok(())
