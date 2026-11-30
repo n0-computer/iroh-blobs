@@ -2,7 +2,7 @@ use std::{collections::HashSet, io, ops::Range, path::PathBuf};
 
 use bao_tree::ChunkRanges;
 use bytes::Bytes;
-use iroh::{address_lookup::MemoryLookup, protocol::Router, EndpointId};
+use iroh::{address_lookup::MemoryLookup, endpoint::VarInt, protocol::Router, EndpointId};
 use irpc::RpcMessage;
 use n0_future::{task::AbortOnDropHandle, StreamExt};
 use n0_tracing_test::traced_test;
@@ -16,7 +16,7 @@ use crate::{
         blobs::{Bitfield, BlobStatus},
         RequestError, Store,
     },
-    get,
+    get::{self, StreamPair},
     hashseq::HashSeq,
     net_protocol::BlobsProtocol,
     protocol::{ChunkRangesSeq, GetManyRequest, ObserveRequest, PushRequest},
@@ -32,7 +32,7 @@ use crate::{
         util::{observer::Combine, tests::create_n0_bao},
     },
     test_net::test_endpoint,
-    util::sink::Drain,
+    util::{sink::Drain, AsyncWriteSendStream, AsyncWriteSendStreamExtra},
     BlobFormat, Hash, HashAndFormat,
 };
 
@@ -269,6 +269,36 @@ async fn two_nodes_get_blobs_fs() -> TestResult<()> {
     two_nodes_get_blobs(r1, &store1, r2, &store2).await
 }
 
+/// The send half of a [`StreamPair`] that discards the request.
+pub(crate) struct Discard(tokio::io::Sink);
+
+impl AsyncWriteSendStreamExtra for Discard {
+    fn inner(&mut self) -> &mut (impl tokio::io::AsyncWrite + Unpin + Send) {
+        &mut self.0
+    }
+
+    fn reset(&mut self, _code: VarInt) -> io::Result<()> {
+        Ok(())
+    }
+
+    async fn stopped(&mut self) -> io::Result<Option<VarInt>> {
+        std::future::pending().await
+    }
+
+    fn id(&self) -> u64 {
+        0
+    }
+}
+
+/// Returns a provider that answers any request with `response`.
+pub(crate) fn canned(response: Bytes) -> StreamPair<Bytes, AsyncWriteSendStream<Discard>> {
+    StreamPair::new(
+        0,
+        response,
+        AsyncWriteSendStream::new(Discard(tokio::io::sink())),
+    )
+}
+
 /// A get must fail if the local store fails to write the last batch.
 #[cfg(unix)]
 #[tokio::test]
@@ -276,33 +306,7 @@ async fn two_nodes_get_blobs_fs() -> TestResult<()> {
 async fn get_blob_store_write_error_fs() -> TestResult<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    use iroh::endpoint::VarInt;
-
-    use crate::{
-        get::StreamPair,
-        protocol::GetRequest,
-        util::{AsyncWriteSendStream, AsyncWriteSendStreamExtra},
-    };
-
-    struct Sink(tokio::io::Sink);
-
-    impl AsyncWriteSendStreamExtra for Sink {
-        fn inner(&mut self) -> &mut (impl tokio::io::AsyncWrite + Unpin + Send) {
-            &mut self.0
-        }
-
-        fn reset(&mut self, _code: VarInt) -> io::Result<()> {
-            Ok(())
-        }
-
-        async fn stopped(&mut self) -> io::Result<Option<VarInt>> {
-            std::future::pending().await
-        }
-
-        fn id(&self) -> u64 {
-            0
-        }
-    }
+    use crate::protocol::GetRequest;
 
     let testdir = tempfile::tempdir()?;
     let db_path = testdir.path().join("db");
@@ -318,9 +322,10 @@ async fn get_blob_store_write_error_fs() -> TestResult<()> {
         // running as root, permissions are not enforced
         return Ok(());
     }
-    let sink = AsyncWriteSendStream::new(Sink(tokio::io::sink()));
-    let sp = StreamPair::new(0, Bytes::from(response), sink);
-    let res = store.remote().execute_get(sp, GetRequest::blob(hash)).await;
+    let res = store
+        .remote()
+        .execute_get(canned(response.into()), GetRequest::blob(hash))
+        .await;
     std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755))?;
     assert!(
         matches!(res, Err(get::GetError::LocalFailure { .. })),
