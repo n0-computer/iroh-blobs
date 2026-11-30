@@ -9,7 +9,7 @@ use std::{
 };
 
 use bao_tree::{
-    io::{BaoContentItem, Leaf},
+    io::{round_up_to_chunks, BaoContentItem, Leaf},
     ChunkNum, ChunkRanges,
 };
 use genawaiter::sync::{Co, Gen};
@@ -17,10 +17,14 @@ use iroh::endpoint::Connection;
 use irpc::util::{AsyncReadVarintExt, WriteVarintExt};
 use n0_error::{e, stack_error, AnyError, Result, StdResultExt};
 use n0_future::{io, Stream, StreamExt};
+use range_collections::RangeSet2;
 use ref_cast::RefCast;
 use tracing::{debug, trace};
 
-use super::blobs::{Bitfield, ExportBaoOptions};
+use super::{
+    blobs::{Bitfield, ExportBaoOptions},
+    proto::ExportRangesItem,
+};
 use crate::{
     api::{self, blobs::WriteProgress, ApiClient, Store},
     get::{
@@ -38,7 +42,7 @@ use crate::{
     provider::events::{ClientResult, ProgressError},
     store::IROH_BLOCK_SIZE,
     util::{
-        sink::{Sink, TokioMpscSenderSink},
+        sink::{Drain, Sink, TokioMpscSenderSink},
         RecvStream, SendStream,
     },
     Hash, HashAndFormat,
@@ -59,6 +63,9 @@ use crate::{
 ///
 /// If you are not interested in the details and just want your data, you can use
 /// [`Remote::fetch`]. This will internally do the dance described above.
+///
+/// To read byte ranges of a blob while its missing chunks arrive, use
+/// [`Remote::fetch_ranges`].
 #[derive(Debug, Clone, RefCast)]
 #[repr(transparent)]
 pub struct Remote {
@@ -123,6 +130,21 @@ impl GetProgress {
             ))
         })
     }
+}
+
+/// An item of the stream that [`Remote::fetch_ranges`] returns.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum FetchRangesItem {
+    /// Verified data of the requested ranges, in ascending offset order.
+    Data(Leaf),
+    /// All requested data, clipped to the size of the blob, was sent.
+    ///
+    /// The stats are those of the download. They are the default if the store
+    /// had all requested data. This is the last item.
+    Done(Stats),
+    /// The fetch failed. This is the last item.
+    Error(GetError),
 }
 
 #[derive(Debug)]
@@ -535,6 +557,145 @@ impl Remote {
         Ok(stats)
     }
 
+    /// Returns byte ranges of a blob, and fetches the chunks that the store lacks.
+    ///
+    /// The stream yields the data of `ranges`, clipped to the size of the
+    /// blob, as [`FetchRangesItem::Data`] in ascending offset order. It ends
+    /// with [`FetchRangesItem::Done`] after the last data, or with
+    /// [`FetchRangesItem::Error`].
+    ///
+    /// Data that the store has comes from the store. Only the missing chunks
+    /// are requested over `conn`, and `conn` is opened only if a chunk is
+    /// missing. Each fetched leaf is verified and passed to the store's import
+    /// before the stream yields it, without a wait for the rest of the request.
+    ///
+    /// A temp tag protects the blob from garbage collection until the stream
+    /// ends. Dropping the stream stops the download. The store still imports
+    /// every leaf that the stream yielded, but only a tag of your own keeps it
+    /// there after the stream ends.
+    ///
+    /// The download proceeds as the stream is polled, so a slow reader slows
+    /// the provider. There is no timeout. To detect a provider that stalls,
+    /// wrap each call to `next` in a timeout and drop the stream when it
+    /// expires.
+    ///
+    /// If `hash` is a hash sequence, this fetches only the sequence blob, not
+    /// its children.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use iroh::endpoint::Connection;
+    /// use iroh_blobs::{
+    ///     api::{remote::FetchRangesItem, Store},
+    ///     Hash,
+    /// };
+    /// use n0_future::StreamExt;
+    ///
+    /// # async fn example(store: Store, conn: Connection, hash: Hash) -> n0_error::Result<()> {
+    /// let mut items = store.remote().fetch_ranges(conn, hash, 1000..5000);
+    /// let mut data = Vec::new();
+    /// while let Some(item) = items.next().await {
+    ///     match item {
+    ///         FetchRangesItem::Data(leaf) => data.extend_from_slice(&leaf.data),
+    ///         FetchRangesItem::Done(_stats) => break,
+    ///         FetchRangesItem::Error(cause) => return Err(cause.into()),
+    ///         _ => {}
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn fetch_ranges(
+        &self,
+        conn: impl GetStreamPair,
+        hash: impl Into<Hash>,
+        ranges: impl Into<RangeSet2<u64>>,
+    ) -> impl Stream<Item = FetchRangesItem> + Send + 'static {
+        let this = self.clone();
+        let hash = hash.into();
+        let ranges = ranges.into();
+        Gen::new(move |co| async move {
+            let item = match this.fetch_ranges_impl(conn, hash, &ranges, &co).await {
+                Ok(stats) => FetchRangesItem::Done(stats),
+                Err(cause) => FetchRangesItem::Error(cause),
+            };
+            co.yield_(item).await;
+        })
+    }
+
+    async fn fetch_ranges_impl(
+        &self,
+        conn: impl GetStreamPair,
+        hash: Hash,
+        ranges: &RangeSet2<u64>,
+        co: &Co<FetchRangesItem>,
+    ) -> GetResult<Stats> {
+        if hash == Hash::EMPTY || ranges.is_empty() {
+            return Ok(Stats::default());
+        }
+        let store = self.store();
+        // Protect the blob before reading its bitfield, so the chunks the
+        // bitfield lists stay until the stream ends.
+        let _tag = store
+            .tags()
+            .temp_tag(HashAndFormat::raw(hash))
+            .await
+            .map_err(|e| e!(GetError::LocalFailure, e.into()))?;
+        let bitfield = store
+            .observe(hash)
+            .await
+            .map_err(|e| e!(GetError::LocalFailure, e.into()))?;
+        let missing = round_up_to_chunks(ranges) - &bitfield.ranges;
+        let mut output = RangesOutput {
+            store,
+            hash,
+            ranges,
+            sent: 0,
+            co,
+        };
+        let Some(first_missing) = missing.boundaries().first().copied() else {
+            output.send_stored_rest().await?;
+            return Ok(Stats::default());
+        };
+        // Stored data comes first, so a slow or failed dial cannot hold it back.
+        output.send_stored_until(first_missing.to_bytes()).await?;
+        debug!(%hash, ?missing, "fetching missing chunks");
+        let conn = conn
+            .open_stream_pair()
+            .await
+            .map_err(|e| e!(InitialNextError::Open, e))?;
+        let request = GetRequest::blob_ranges(hash, missing);
+        let connected =
+            AtConnected::new(conn.t0, conn.recv, conn.send, request, Default::default());
+        let next = connected
+            .next()
+            .await
+            .map_err(|e| e!(GetError::ConnectedNext, e))?;
+        let closing = match next {
+            ConnectedNext::StartRoot(root) => {
+                let end =
+                    get_blob_ranges_impl(root.next(), hash, store, Drain, &mut output).await?;
+                match end.next() {
+                    EndBlobNext::Closing(closing) => closing,
+                    EndBlobNext::MoreChildren(child) => child.finish(),
+                }
+            }
+            // The request has only root ranges, so the response starts with
+            // the root and has no children.
+            ConnectedNext::StartChild(child) => child.finish(),
+            ConnectedNext::Closing(closing) => closing,
+        };
+        // The import has finished, so the stored tail is complete. Send it
+        // before the provider closes, which can fail or take a while.
+        output.send_stored_rest().await?;
+        let stats = closing
+            .next()
+            .await
+            .map_err(|e| e!(GetError::AtClosingNext, e))?;
+        Ok(stats)
+    }
+
     pub fn observe(
         &self,
         conn: Connection,
@@ -688,7 +849,7 @@ impl Remote {
         {
             ConnectedNext::StartRoot(at_start_root) => {
                 let header = at_start_root.next();
-                let end = get_blob_ranges_impl(header, root, store, &mut progress).await?;
+                let end = get_blob_ranges_impl(header, root, store, &mut progress, Drain).await?;
                 match end.next() {
                     EndBlobNext::MoreChildren(at_start_child) => Ok(at_start_child),
                     EndBlobNext::Closing(at_closing) => Err(at_closing),
@@ -719,7 +880,8 @@ impl Remote {
                     };
                     trace!("getting child {offset} {}", hash.fmt_short());
                     let header = at_start_child.next(hash);
-                    let end = get_blob_ranges_impl(header, hash, store, &mut progress).await?;
+                    let end =
+                        get_blob_ranges_impl(header, hash, store, &mut progress, Drain).await?;
                     next_child = match end.next() {
                         EndBlobNext::MoreChildren(at_start_child) => Ok(at_start_child),
                         EndBlobNext::Closing(at_closing) => Err(at_closing),
@@ -784,7 +946,8 @@ impl Remote {
                     };
                     trace!("getting child {offset} {}", hash.fmt_short());
                     let header = at_start_child.next(hash);
-                    let end = get_blob_ranges_impl(header, hash, store, &mut progress).await?;
+                    let end =
+                        get_blob_ranges_impl(header, hash, store, &mut progress, Drain).await?;
                     next_child = match end.next() {
                         EndBlobNext::MoreChildren(at_start_child) => Ok(at_start_child),
                         EndBlobNext::Closing(at_closing) => Err(at_closing),
@@ -875,12 +1038,19 @@ fn get_buffer_size(size: NonZeroU64) -> usize {
     (size.get() / (IROH_BLOCK_SIZE.bytes() as u64) + 2).min(64) as usize
 }
 
-async fn get_blob_ranges_impl<R: RecvStream>(
+/// Reads one blob of a get response into the store.
+///
+/// Each verified leaf goes to `leaves` after it was sent to the store.
+async fn get_blob_ranges_impl<R: RecvStream, E>(
     header: AtBlobHeader<R>,
     hash: Hash,
     store: &Store,
     mut progress: impl Sink<u64, Error = irpc::channel::SendError>,
-) -> GetResult<AtEndBlob<R>> {
+    mut leaves: impl Sink<Leaf, Error = E>,
+) -> GetResult<AtEndBlob<R>>
+where
+    GetError: From<E>,
+{
     let (mut content, size) = header
         .next()
         .await
@@ -911,11 +1081,21 @@ async fn get_blob_ranges_impl<R: RecvStream>(
                         .send(next.stats().payload_bytes_read)
                         .await
                         .map_err(|e| e!(GetError::LocalFailure, e.into()))?;
+                    let leaf = match &item {
+                        BaoContentItem::Leaf(leaf) => Some(Leaf {
+                            offset: leaf.offset,
+                            data: leaf.data.clone(),
+                        }),
+                        BaoContentItem::Parent(_) => None,
+                    };
                     handle
                         .tx
                         .send(item)
                         .await
                         .map_err(|e| e!(GetError::IrpcSend, e))?;
+                    if let Some(leaf) = leaf {
+                        leaves.send(leaf).await?;
+                    }
                     content = next;
                 }
                 BlobContentNext::Done(end) => {
@@ -939,6 +1119,76 @@ async fn get_blob_ranges_impl<R: RecvStream>(
     };
     let (_, end) = tokio::try_join!(complete, write)?;
     Ok(end)
+}
+
+/// Sends the requested bytes of a blob in offset order.
+///
+/// The bytes come from fetched leaves or from the store. Fetched leaves arrive
+/// in ascending order. A requested byte before a leaf that no earlier leaf
+/// covered is in a chunk that was not missing, so it comes from the store.
+struct RangesOutput<'a> {
+    store: &'a Store,
+    hash: Hash,
+    ranges: &'a RangeSet2<u64>,
+    /// The offset up to which the requested bytes were sent.
+    sent: u64,
+    co: &'a Co<FetchRangesItem>,
+}
+
+impl RangesOutput<'_> {
+    /// Sends the requested bytes from the store, up to `end`.
+    async fn send_stored_until(&mut self, end: u64) -> GetResult<()> {
+        let stored = self.ranges & &RangeSet2::from(self.sent..end);
+        self.sent = self.sent.max(end);
+        self.send_from_store(stored).await
+    }
+
+    /// Sends the requested bytes from the store, up to the end of the blob.
+    async fn send_stored_rest(&mut self) -> GetResult<()> {
+        let stored = self.ranges & &RangeSet2::from(self.sent..);
+        self.send_from_store(stored).await
+    }
+
+    async fn send_from_store(&mut self, stored: RangeSet2<u64>) -> GetResult<()> {
+        if stored.is_empty() {
+            return Ok(());
+        }
+        let mut items = self.store.export_ranges(self.hash, stored).stream();
+        while let Some(item) = items.next().await {
+            match item {
+                ExportRangesItem::Size(_) => {}
+                ExportRangesItem::Data(leaf) => self.co.yield_(FetchRangesItem::Data(leaf)).await,
+                ExportRangesItem::Error(cause) => {
+                    return Err(e!(GetError::LocalFailure, cause.into()))
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Sink<Leaf> for RangesOutput<'_> {
+    type Error = GetError;
+
+    async fn send(&mut self, leaf: Leaf) -> GetResult<()> {
+        self.send_stored_until(leaf.offset).await?;
+        let end = leaf.offset + leaf.data.len() as u64;
+        // Bounded by `end`, so the boundaries come in pairs.
+        let fetched = self.ranges & &RangeSet2::from(self.sent..end);
+        for &[start, stop] in fetched.boundaries().as_chunks::<2>().0 {
+            let data = leaf
+                .data
+                .slice((start - leaf.offset) as usize..(stop - leaf.offset) as usize);
+            self.co
+                .yield_(FetchRangesItem::Data(Leaf {
+                    offset: start,
+                    data,
+                }))
+                .await;
+        }
+        self.sent = self.sent.max(end);
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -1037,21 +1287,44 @@ where
 #[cfg(test)]
 #[cfg(feature = "fs-store")]
 mod tests {
-    use bao_tree::{ChunkNum, ChunkRanges};
-    use testresult::TestResult;
+    use std::{sync::Arc, time::Duration};
 
+    use bao_tree::{
+        io::{round_up_to_chunks, Leaf},
+        ChunkNum, ChunkRanges,
+    };
+    use bytes::Bytes;
+    use iroh::{endpoint::Connection, protocol::Router};
+    use n0_future::{task::AbortOnDropHandle, Stream, StreamExt};
+    use range_collections::RangeSet2;
+    use tempfile::TempDir;
+    use testresult::TestResult;
+    use tokio::sync::{mpsc, watch};
+
+    use super::FetchRangesItem;
     use crate::{
-        api::blobs::Blobs,
+        api::{
+            blobs::{Bitfield, Blobs},
+            Store,
+        },
+        get::{GetError, GetResult, Stats},
         protocol::{ChunkRangesExt, ChunkRangesSeq, GetRequest},
+        provider::events::{EventMask, EventSender, ProviderMessage, RequestMode, RequestUpdate},
         store::{
             fs::{
+                options::Options,
                 tests::{test_data, INTERESTING_SIZES},
                 FsStore,
             },
             mem::MemStore,
-            util::tests::create_n0_bao,
+            util::{observer::Combine, tests::create_n0_bao},
+            GcConfig, ProtectCb, ProtectOutcome,
         },
-        tests::{add_test_hash_seq, add_test_hash_seq_incomplete},
+        tests::{
+            add_test_hash_seq, add_test_hash_seq_incomplete, canned, node_test_setup_fs,
+            node_test_setup_mem, node_test_setup_with_events_fs, node_test_setup_with_events_mem,
+        },
+        Hash, HashAndFormat,
     };
 
     #[tokio::test]
@@ -1287,5 +1560,441 @@ mod tests {
             assert!(info.is_complete());
         }
         Ok(())
+    }
+
+    /// Collects the stream of [`super::Remote::fetch_ranges`].
+    ///
+    /// Checks that each leaf has the right bytes of `data`, lies in `ranges`,
+    /// and comes after the leaf before it. Returns the byte ranges the leaves
+    /// cover, and the result that ends the stream.
+    async fn collect_fetch(
+        items: impl Stream<Item = FetchRangesItem>,
+        data: &[u8],
+        ranges: &RangeSet2<u64>,
+    ) -> (RangeSet2<u64>, GetResult<Stats>) {
+        let mut items = std::pin::pin!(items);
+        let mut covered = RangeSet2::empty();
+        let mut sent = 0;
+        while let Some(item) = items.next().await {
+            let result = match item {
+                FetchRangesItem::Data(leaf) => {
+                    let range = leaf_range(&leaf);
+                    assert!(!leaf.data.is_empty(), "empty leaf at {}", leaf.offset);
+                    assert!(leaf.offset >= sent, "leaf at {} after {sent}", leaf.offset);
+                    assert_eq!(leaf.data, data[leaf.offset as usize..][..leaf.data.len()]);
+                    assert!(ranges.is_superset(&range), "{range:?} outside {ranges:?}");
+                    sent = leaf.offset + leaf.data.len() as u64;
+                    covered |= range;
+                    continue;
+                }
+                FetchRangesItem::Done(stats) => Ok(stats),
+                FetchRangesItem::Error(cause) => Err(cause),
+            };
+            assert!(items.next().await.is_none(), "items after {result:?}");
+            return (covered, result);
+        }
+        panic!("the stream ended without a result");
+    }
+
+    fn leaf_range(leaf: &Leaf) -> RangeSet2<u64> {
+        RangeSet2::from(leaf.offset..leaf.offset + leaf.data.len() as u64)
+    }
+
+    /// Returns the requested bytes of a blob of `size` bytes.
+    fn clipped(ranges: &RangeSet2<u64>, size: usize) -> RangeSet2<u64> {
+        ranges & &RangeSet2::from(0..size as u64)
+    }
+
+    /// Returns the end of `covered`, and checks that it starts at 0.
+    fn prefix_end(covered: &RangeSet2<u64>) -> u64 {
+        let end = covered.boundaries().last().copied().unwrap_or_default();
+        assert_eq!(*covered, RangeSet2::from(0..end));
+        end
+    }
+
+    /// Waits until `store` has the chunks of `hash` that cover `bytes`.
+    async fn wait_for_bytes(store: &Store, hash: Hash, bytes: &RangeSet2<u64>) -> TestResult<()> {
+        let chunks = round_up_to_chunks(bytes);
+        let mut updates = store.observe(hash).stream().await?;
+        let mut current = Bitfield::empty();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !current.ranges.is_superset(&chunks) {
+                current = current.combine(updates.next().await.expect("observe ended"));
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// An fs store and a mem store. The fs store lives in the returned dir.
+    async fn stores() -> TestResult<(TempDir, [Store; 2])> {
+        let dir = tempfile::tempdir()?;
+        let fs = FsStore::load(dir.path().join("blobs.db")).await?;
+        Ok((dir, [fs.into(), MemStore::new().into()]))
+    }
+
+    /// A provider and a reader node.
+    struct Nodes {
+        provider: Router,
+        provider_store: Store,
+        reader: Router,
+        reader_store: Store,
+        _dir: Option<TempDir>,
+    }
+
+    impl Nodes {
+        /// Returns nodes with fs stores, and nodes with mem stores.
+        async fn both(mut events: impl FnMut() -> EventSender) -> TestResult<[Nodes; 2]> {
+            let dir = tempfile::tempdir()?;
+            let (provider, provider_store, ..) =
+                node_test_setup_with_events_fs(dir.path().join("provider"), events()).await?;
+            let (reader, reader_store, ..) = node_test_setup_fs(dir.path().join("reader")).await?;
+            let fs = Nodes {
+                provider,
+                provider_store: provider_store.into(),
+                reader,
+                reader_store: reader_store.into(),
+                _dir: Some(dir),
+            };
+            let (provider, provider_store, _) = node_test_setup_with_events_mem(events()).await?;
+            let (reader, reader_store, _) = node_test_setup_mem().await?;
+            let mem = Nodes {
+                provider,
+                provider_store: provider_store.into(),
+                reader,
+                reader_store: reader_store.into(),
+                _dir: None,
+            };
+            Ok([fs, mem])
+        }
+
+        async fn connect(&self) -> TestResult<Connection> {
+            let addr = self.provider.endpoint().addr();
+            Ok(self.reader.endpoint().connect(addr, crate::ALPN).await?)
+        }
+
+        fn fetch(
+            &self,
+            conn: &Connection,
+            hash: Hash,
+            ranges: &RangeSet2<u64>,
+        ) -> impl Stream<Item = FetchRangesItem> {
+            self.reader_store
+                .remote()
+                .fetch_ranges(conn.clone(), hash, ranges.clone())
+        }
+
+        async fn shutdown(self) -> TestResult<()> {
+            tokio::try_join!(self.provider.shutdown(), self.reader.shutdown())?;
+            Ok(())
+        }
+    }
+
+    /// Fetches over a connection: missing, partly present, and lacking data.
+    #[tokio::test]
+    async fn fetch_ranges_from_provider() -> TestResult<()> {
+        for nodes in Nodes::both(|| EventSender::DEFAULT).await? {
+            fetch_ranges_missing(&nodes).await?;
+            fetch_ranges_partly_present(&nodes).await?;
+            fetch_ranges_provider_lacks_data(&nodes).await?;
+            nodes.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    /// A reader without the blob gets the requested bytes, and stores them.
+    async fn fetch_ranges_missing(nodes: &Nodes) -> TestResult<()> {
+        let size = 1024 * 1024 + 7;
+        let data = test_data(size);
+        let hash = nodes.provider_store.add_bytes(data.clone()).await?.hash;
+        let conn = nodes.connect().await?;
+        // The first range is past the end. Without a verified size it counts
+        // as missing, and the provider sends the last chunk, which has no
+        // requested bytes.
+        for ranges in [
+            RangeSet2::from(2_000_000..3_000_000),
+            RangeSet2::from(100_000..300_000),
+            RangeSet2::from(900_000..),
+        ] {
+            let (covered, result) =
+                collect_fetch(nodes.fetch(&conn, hash, &ranges), &data, &ranges).await;
+            assert!(result?.payload_bytes_read > 0);
+            assert_eq!(covered, clipped(&ranges, size));
+            // The fetch waits for the store, so the data is there now.
+            let stored = nodes.reader_store.observe(hash).await?;
+            assert!(stored.ranges.is_superset(&round_up_to_chunks(&ranges)));
+        }
+        // The fetches reached the end, so the size is verified.
+        let stored = nodes.reader_store.observe(hash).await?;
+        assert_eq!(stored.validated_size(), Some(size as u64));
+        Ok(())
+    }
+
+    /// A reader with part of the blob asks the provider only for the rest.
+    ///
+    /// The provider has only the chunk groups that the reader lacks, so a
+    /// fetch fails if it asks for more. The cases start with a missing part,
+    /// start with a stored part, and end with a stored part.
+    async fn fetch_ranges_partly_present(nodes: &Nodes) -> TestResult<()> {
+        let stored = ChunkRanges::chunks(16..48) | ChunkRanges::chunks(80..96);
+        let cases = [
+            RangeSet2::from(10_000..60_000) | RangeSet2::from(70_000..120_000),
+            RangeSet2::from(20_000..55_000),
+            RangeSet2::from(0..40_000),
+        ];
+        let conn = nodes.connect().await?;
+        // A different size for each case, so each case has its own blob.
+        for (size, ranges) in (200_000..).zip(cases) {
+            let data = test_data(size);
+            let rest = ChunkRanges::all() - &stored;
+            for (store, chunks) in [
+                (&nodes.reader_store, &stored),
+                (&nodes.provider_store, &rest),
+            ] {
+                let (hash, bao) = create_n0_bao(&data, chunks)?;
+                store.import_bao_bytes(hash, chunks.clone(), bao).await?;
+            }
+            let hash = Hash::new(&data);
+            let (covered, result) =
+                collect_fetch(nodes.fetch(&conn, hash, &ranges), &data, &ranges).await;
+            assert_eq!(covered, clipped(&ranges, size));
+            // The ranges end before the blob, so the missing chunks are bounded.
+            let missing = round_up_to_chunks(&ranges) - &stored;
+            let missing_bytes: u64 = missing
+                .boundaries()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[start, end]| end.to_bytes() - start.to_bytes())
+                .sum();
+            assert_eq!(result?.payload_bytes_read, missing_bytes);
+        }
+        Ok(())
+    }
+
+    /// A provider that lacks data fails the stream at the first chunk it lacks.
+    ///
+    /// The provider resets its stream there. QUIC may drop the data before a
+    /// reset that the reader did not read yet, so the stream yields a prefix,
+    /// possibly empty, of the part the provider has, and the store keeps it.
+    async fn fetch_ranges_provider_lacks_data(nodes: &Nodes) -> TestResult<()> {
+        let size = 256 * 1024;
+        let data = test_data(size);
+        let ranges = RangeSet2::from(0..size as u64);
+        let has = ChunkRanges::chunks(..32);
+        let (hash, bao) = create_n0_bao(&data, &has)?;
+        nodes
+            .provider_store
+            .import_bao_bytes(hash, has, bao)
+            .await?;
+        let conn = nodes.connect().await?;
+        let (covered, result) =
+            collect_fetch(nodes.fetch(&conn, hash, &ranges), &data, &ranges).await;
+        assert!(result.is_err(), "{result:?}");
+        assert!(prefix_end(&covered) <= 32 * 1024);
+        wait_for_bytes(&nodes.reader_store, hash, &covered).await?;
+
+        // A blob the provider does not have at all fails before any data.
+        let other = test_data(size + 1);
+        let (covered, result) = collect_fetch(
+            nodes.fetch(&conn, Hash::new(&other), &ranges),
+            &other,
+            &ranges,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(GetError::AtBlobHeaderNext { .. })),
+            "{result:?}"
+        );
+        assert!(covered.is_empty());
+        Ok(())
+    }
+
+    /// A reader that has the requested bytes does not use the connection.
+    ///
+    /// The connection fails the fetch if it is used. The cases are a complete
+    /// blob, also with ranges past its end or none, and stored chunks of a
+    /// partial blob.
+    #[tokio::test]
+    async fn fetch_ranges_present() -> TestResult<()> {
+        let (_dir, stores) = stores().await?;
+        for store in stores {
+            let data = test_data(100_000);
+            let complete = store.add_bytes(data.clone()).await?.hash;
+            let partial_data = test_data(100_001);
+            let stored = ChunkRanges::chunks(..32);
+            let (partial, bao) = create_n0_bao(&partial_data, &stored)?;
+            store.import_bao_bytes(partial, stored, bao).await?;
+            let cases = [
+                (complete, &data, RangeSet2::from(1000..5000)),
+                (complete, &data, RangeSet2::from(50_000..)),
+                (complete, &data, RangeSet2::from(200_000..300_000)),
+                (complete, &data, RangeSet2::empty()),
+                (partial, &partial_data, RangeSet2::from(1000..20_000)),
+            ];
+            for (hash, data, ranges) in cases {
+                let items = store
+                    .remote()
+                    .fetch_ranges(canned(Bytes::new()), hash, ranges.clone());
+                let (covered, result) = collect_fetch(items, data, &ranges).await;
+                assert_eq!(result?, Stats::default());
+                assert_eq!(covered, clipped(&ranges, data.len()));
+            }
+        }
+        Ok(())
+    }
+
+    /// A response that stops in the middle or has bad data fails the stream.
+    ///
+    /// The stream yields the verified bytes before the failure, and the store
+    /// keeps them. The bytes of the bad leaf and after it never reach the
+    /// caller.
+    #[tokio::test]
+    async fn fetch_ranges_bad_response() -> TestResult<()> {
+        let (_dir, stores) = stores().await?;
+        let cut: fn(&mut Vec<u8>) = |response| response.truncate(response.len() / 2);
+        let flip: fn(&mut Vec<u8>) = |response| {
+            let middle = response.len() / 2;
+            response[middle] ^= 1;
+        };
+        for store in stores {
+            // A different size for each case, so each case has its own blob.
+            for (size, damage) in [(256 * 1024, cut), (256 * 1024 + 1, flip)] {
+                let data = test_data(size);
+                let ranges = RangeSet2::from(0..size as u64);
+                let (hash, mut response) = create_n0_bao(&data, &ChunkRanges::all())?;
+                damage(&mut response);
+                let items =
+                    store
+                        .remote()
+                        .fetch_ranges(canned(response.into()), hash, ranges.clone());
+                let (covered, result) = collect_fetch(items, &data, &ranges).await;
+                assert!(matches!(result, Err(GetError::Decode { .. })), "{result:?}");
+                let end = prefix_end(&covered);
+                assert!(end > 0 && end < size as u64, "sent up to {end}");
+                wait_for_bytes(&store, hash, &covered).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// GC during a fetch keeps the blob, also the part that was stored before.
+    #[tokio::test]
+    async fn fetch_ranges_survives_gc() -> TestResult<()> {
+        let dir = tempfile::tempdir()?;
+        let (gc, fs_runs) = counted_gc();
+        let options = Options {
+            gc: Some(gc),
+            ..Options::new(dir.path())
+        };
+        let fs = FsStore::load_with_opts(dir.path().join("blobs.db"), options).await?;
+        let (gc, mem_runs) = counted_gc();
+        let mem = MemStore::new_with_opts(crate::store::mem::Options {
+            gc_config: Some(gc),
+        });
+        for (store, mut runs) in [(fs.into(), fs_runs), (mem.into(), mem_runs)] {
+            let store: Store = store;
+            let size = 256 * 1024;
+            let data = test_data(size);
+            let stored = ChunkRanges::chunks(64..128);
+            let (hash, bao) = create_n0_bao(&data, &stored)?;
+            // Keeps the stored part until the fetch protects it.
+            let tag = store.tags().temp_tag(HashAndFormat::raw(hash)).await?;
+            store.import_bao_bytes(hash, stored.clone(), bao).await?;
+            let ranges = RangeSet2::from(0..size as u64);
+            let (_, response) = create_n0_bao(&data, &(ChunkRanges::all() - &stored))?;
+            let mut items =
+                store
+                    .remote()
+                    .fetch_ranges(canned(response.into()), hash, ranges.clone());
+            let Some(FetchRangesItem::Data(first)) = items.next().await else {
+                panic!("the stream did not start with data");
+            };
+            drop(tag);
+            // Two more counts mean a whole run started and ended in between.
+            let after = *runs.borrow();
+            tokio::time::timeout(Duration::from_secs(10), runs.wait_for(|n| *n >= after + 2))
+                .await??;
+            let (covered, result) = collect_fetch(items, &data, &ranges).await;
+            result?;
+            assert_eq!(covered | leaf_range(&first), ranges);
+        }
+        Ok(())
+    }
+
+    /// Returns a GC config that runs GC often, and a count of its runs.
+    ///
+    /// The count goes up before each sweep.
+    fn counted_gc() -> (GcConfig, watch::Receiver<u64>) {
+        let (count, runs) = watch::channel(0);
+        let add_protected: ProtectCb = Arc::new(move |_live| {
+            count.send_modify(|runs| *runs += 1);
+            Box::pin(async { ProtectOutcome::Continue })
+        });
+        let config = GcConfig {
+            interval: Duration::from_millis(10),
+            add_protected: Some(add_protected),
+        };
+        (config, runs)
+    }
+
+    /// Dropping the stream stops the provider, and the store keeps the yielded bytes.
+    #[tokio::test]
+    async fn fetch_ranges_dropped() -> TestResult<()> {
+        let (ends_tx, mut ends) = mpsc::channel(16);
+        let mut tasks = Vec::new();
+        let events = || {
+            let mask = EventMask {
+                get: RequestMode::NotifyLog,
+                ..EventMask::DEFAULT
+            };
+            let (events, messages) = EventSender::channel(16, mask);
+            tasks.push(AbortOnDropHandle::new(n0_future::task::spawn(
+                report_get_ends(messages, ends_tx.clone()),
+            )));
+            events
+        };
+        for nodes in Nodes::both(events).await? {
+            // More than the QUIC stream window and send buffer hold, so the
+            // provider cannot finish while the reader does not read.
+            let size = 8 * 1024 * 1024;
+            let data = test_data(size);
+            let hash = nodes.provider_store.add_bytes(data).await?.hash;
+            // The connection stays open, so only the stream can stop the provider.
+            let conn = nodes.connect().await?;
+            let ranges = RangeSet2::from(0..size as u64);
+            let mut items = Box::pin(nodes.fetch(&conn, hash, &ranges));
+            let Some(FetchRangesItem::Data(first)) = items.next().await else {
+                panic!("the stream did not start with data");
+            };
+            drop(items);
+            let end = tokio::time::timeout(Duration::from_secs(10), ends.recv()).await?;
+            assert!(matches!(end, Some(RequestUpdate::Aborted(_))), "{end:?}");
+            wait_for_bytes(&nodes.reader_store, hash, &leaf_range(&first)).await?;
+            assert!(!nodes.reader_store.observe(hash).await?.is_complete());
+            assert!(conn.close_reason().is_none());
+            nodes.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    /// Sends how each get request of the provider `messages` ends.
+    async fn report_get_ends(
+        mut messages: mpsc::Receiver<ProviderMessage>,
+        ends: mpsc::Sender<RequestUpdate>,
+    ) {
+        while let Some(message) = messages.recv().await {
+            let ProviderMessage::GetRequestReceivedNotify(mut request) = message else {
+                continue;
+            };
+            while let Ok(Some(update)) = request.rx.recv().await {
+                if matches!(
+                    update,
+                    RequestUpdate::Completed(_) | RequestUpdate::Aborted(_)
+                ) {
+                    ends.send(update).await.ok();
+                }
+            }
+        }
     }
 }
