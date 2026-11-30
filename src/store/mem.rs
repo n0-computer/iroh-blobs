@@ -63,7 +63,7 @@ use crate::{
     },
     protocol::ChunkRangesExt,
     store::{
-        gc::{run_gc, GcConfig},
+        gc::{collect_garbage, run_gc, GcConfig},
         util::{SizeInfo, SparseMemFile, Tag},
         IROH_BLOCK_SIZE,
     },
@@ -77,9 +77,10 @@ pub struct Options {
 }
 
 #[derive(Debug, Clone)]
-#[repr(transparent)]
 pub struct MemStore {
     client: ApiClient,
+    /// The GC configuration, for [`MemStore::collect_garbage`].
+    gc: Option<GcConfig>,
 }
 
 impl From<MemStore> for crate::api::Store {
@@ -146,12 +147,51 @@ impl MemStore {
 
         let store = Self {
             client: sender.into(),
+            gc: opts.gc_config.clone(),
         };
         if let Some(gc_config) = opts.gc_config {
             n0_future::task::spawn(run_gc(gc_sender, gc_config));
         }
 
         store
+    }
+
+    /// Runs garbage collection now, and returns once it has swept.
+    ///
+    /// The run starts after this call, so it sees every tag change made before
+    /// it. It deletes every blob that no tag or temp tag reaches, and that the
+    /// protect callback of [`GcConfig::add_protected`] from the options of this
+    /// store does not keep. It also works when periodic GC is off.
+    ///
+    /// Each call is a run of its own. Concurrent calls and a periodic run in
+    /// progress do not share it, but run one after the other. Each run marks
+    /// and sweeps the whole store, and tag changes wait while it runs.
+    ///
+    /// Only the store itself has this call. A [`Store`](crate::api::Store) client, also over rpc,
+    /// cannot start a run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the run fails, or if the protect callback aborts it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use iroh_blobs::store::mem::MemStore;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> n0_error::Result<()> {
+    /// let store = MemStore::new();
+    /// let tag = store.add_slice(b"some data").temp_tag().await?;
+    /// let hash = tag.hash();
+    /// drop(tag);
+    /// store.collect_garbage().await?;
+    /// assert!(!store.has(hash).await?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn collect_garbage(&self) -> api::Result<()> {
+        collect_garbage(self, self.gc.as_ref()).await
     }
 }
 
