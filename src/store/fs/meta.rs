@@ -1614,6 +1614,7 @@ mod tests {
             handles: EntityManagerState::new(context, 16, 32, 2),
             temp_tags: Default::default(),
             gc: None,
+            gc_requests: None,
             deferred: Default::default(),
             idle_waiters: Vec::new(),
             _rt: fs::RtWrapper(None),

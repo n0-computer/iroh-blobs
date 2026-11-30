@@ -169,6 +169,12 @@ impl Actor {
                     .await
                     .ok();
             }
+            Command::RunGc(cmd) => {
+                cmd.tx
+                    .send(Err(unsupported("gc not supported").into()))
+                    .await
+                    .ok();
+            }
             Command::CreateTag(cmd) => {
                 cmd.tx
                     .send(Err(unsupported("create tag not supported").into()))

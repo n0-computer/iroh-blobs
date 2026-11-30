@@ -158,6 +158,8 @@ pub enum Request {
     Shutdown(ShutdownRequest),
     #[rpc(tx = mpsc::Sender<GcEvent>, rx = mpsc::Receiver<GcRunUpdate>)]
     GcRun(GcRunRequest),
+    #[rpc(tx = oneshot::Sender<super::Result<()>>)]
+    RunGc(RunGcRequest),
 }
 
 impl Command {
@@ -197,6 +199,14 @@ pub struct ShutdownRequest;
 /// deadlock, since those wait for the session to end.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GcRunRequest;
+
+/// A request to run garbage collection now, see [`crate::api::Store::run_gc`].
+///
+/// The store answers once a full GC run that started after the request has
+/// finished. A store without GC answers with an error of kind
+/// [`io::ErrorKind::Unsupported`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RunGcRequest;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct GcSnapshot {

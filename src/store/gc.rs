@@ -1,13 +1,18 @@
-use std::{collections::HashSet, pin::Pin, sync::Arc};
+use std::{
+    collections::HashSet,
+    io,
+    pin::Pin,
+    sync::{Arc, Mutex},
+};
 
 use bao_tree::ChunkRanges;
 use genawaiter::sync::{Co, Gen};
 use n0_future::{time::Duration, Stream, StreamExt};
-use tokio::sync::mpsc::WeakSender;
+use tokio::sync::{mpsc::WeakSender, Notify};
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    api::{proto::Command, Store},
+    api::{self, proto::Command, Store},
     Hash, HashAndFormat,
 };
 
@@ -144,6 +149,9 @@ fn gc_sweep<'a>(
 #[derive(derive_more::Debug, Clone)]
 pub struct GcConfig {
     /// Interval in which to run garbage collection.
+    ///
+    /// The interval starts again after each run, also after a run that
+    /// [`Store::run_gc`] started.
     pub interval: Duration,
     /// Optional callback to manually add protected blobs.
     ///
@@ -283,22 +291,150 @@ pub async fn gc_run_once(
     Ok(GcOutcome::Swept)
 }
 
+/// The reply to a [`Store::run_gc`] call.
+pub(crate) type GcReply = irpc::channel::oneshot::Sender<api::Result<()>>;
+
+/// Callers of [`Store::run_gc`] that wait for the next GC run.
+///
+/// A store actor adds callers, and its GC task takes them right before it
+/// enters the GC session of a run. A caller that comes later waits for the run
+/// after that, because the snapshot of the run in progress may predate the
+/// caller's tag changes.
+///
+/// A caller that drops its call stays in the list until the next run, and
+/// still causes that run. The list is emptied by every run.
+#[derive(Debug, Default)]
+pub(crate) struct GcRequests {
+    waiting: Mutex<Waiting>,
+    wake: Notify,
+}
+
+#[derive(Debug)]
+enum Waiting {
+    /// Callers for the next run.
+    Open(Vec<GcReply>),
+    /// The GC task ended, so no run comes.
+    Stopped,
+}
+
+impl Default for Waiting {
+    fn default() -> Self {
+        Self::Open(Vec::new())
+    }
+}
+
+impl GcRequests {
+    /// Waits for `interval`, or less if a caller waits for a run.
+    async fn wait(&self, interval: Duration) {
+        let mut sleep = std::pin::pin!(n0_future::time::sleep(interval));
+        loop {
+            tokio::select! {
+                _ = self.wake.notified() => {
+                    // A wake can come from callers that the last run took
+                    // already. Without callers, it is no reason to run.
+                    if self.has_callers() {
+                        debug!("gc: run requested");
+                        return;
+                    }
+                }
+                _ = &mut sleep => return,
+            }
+        }
+    }
+
+    /// Returns whether a caller waits for the next run.
+    fn has_callers(&self) -> bool {
+        matches!(
+            &*self.waiting.lock().expect("poisoned"),
+            Waiting::Open(callers) if !callers.is_empty()
+        )
+    }
+
+    /// Takes the callers for the run that starts now.
+    fn take(&self) -> Vec<GcReply> {
+        match &mut *self.waiting.lock().expect("poisoned") {
+            Waiting::Open(callers) => std::mem::take(callers),
+            Waiting::Stopped => Vec::new(),
+        }
+    }
+}
+
+/// Answers a [`Store::run_gc`] call that reached a store actor.
+///
+/// Adds the caller to the next GC run and wakes the GC task. Fails the call
+/// if the store has no GC, or if its GC task ended.
+pub(crate) async fn request_gc(requests: Option<&GcRequests>, reply: GcReply) {
+    let Some(requests) = requests else {
+        let err = api::Error::io(io::ErrorKind::Unsupported, "gc is not enabled");
+        reply.send(Err(err)).await.ok();
+        return;
+    };
+    let rejected = match &mut *requests.waiting.lock().expect("poisoned") {
+        Waiting::Open(callers) => {
+            callers.push(reply);
+            None
+        }
+        Waiting::Stopped => Some(reply),
+    };
+    match rejected {
+        None => requests.wake.notify_one(),
+        Some(reply) => {
+            let err = api::Error::other("gc has stopped");
+            reply.send(Err(err)).await.ok();
+        }
+    }
+}
+
+/// Marks the GC requests as stopped when the GC task ends, also by a panic.
+///
+/// It drops the waiting callers, so their calls fail instead of waiting for a
+/// run that does not come.
+struct StopOnDrop(Arc<GcRequests>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        *self.0.waiting.lock().expect("poisoned") = Waiting::Stopped;
+    }
+}
+
+/// Returns the reply for the callers of a run that ended with `result`.
+fn reply(result: &api::Result<GcOutcome>) -> api::Result<()> {
+    match result {
+        Ok(GcOutcome::Swept) => Ok(()),
+        Ok(GcOutcome::Aborted) => Err(api::Error::other("gc run aborted by the protect callback")),
+        Err(err) => Err(api::Error::other(format!("gc run failed: {err}"))),
+    }
+}
+
 /// Runs garbage collection in a loop until the store is gone.
+///
+/// A run starts `config.interval` after the last run ended, or at once when a
+/// caller of [`Store::run_gc`] waits in `requests`.
 ///
 /// This holds only a weak sender, so it does not keep the store alive. Once all
 /// handles to the store are dropped, the loop ends.
-pub async fn run_gc(store: WeakSender<Command>, config: GcConfig) {
+pub async fn run_gc(store: WeakSender<Command>, config: GcConfig, requests: Arc<GcRequests>) {
     debug!("gc enabled with interval {:?}", config.interval);
+    let _stop = StopOnDrop(requests.clone());
     let mut live = HashSet::new();
     loop {
         live.clear();
-        n0_future::time::sleep(config.interval).await;
+        requests.wait(config.interval).await;
         let Some(sender) = store.upgrade() else {
             debug!("gc: store dropped, stopping");
             break;
         };
         let store = Store::from_client(sender);
-        if let Err(e) = gc_run_once(&store, &mut live, config.add_protected.as_ref()).await {
+        // Take the callers before the run enters its session, so that its
+        // snapshot has their tag changes. Later callers wait for the next run.
+        let callers = requests.take();
+        let result = gc_run_once(&store, &mut live, config.add_protected.as_ref()).await;
+        // The session has ended, so a slow remote caller only delays the next
+        // run.
+        for caller in callers {
+            caller.send(reply(&result)).await.ok();
+        }
+        if let Err(e) = result {
             error!("error during gc run: {e}");
             break;
         }
@@ -307,9 +443,13 @@ pub async fn run_gc(store: WeakSender<Command>, config: GcConfig) {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self};
+    use std::{
+        io::{self},
+        sync::atomic::{AtomicBool, Ordering},
+    };
 
     use bao_tree::io::EncodeError;
+    use n0_future::future::poll_once;
     use n0_tracing_test::traced_test;
     use range_collections::RangeSet2;
     use testresult::TestResult;
@@ -1238,5 +1378,329 @@ mod tests {
             }) if cause.kind() == io::ErrorKind::NotFound
         ));
         Ok(())
+    }
+
+    /// Release handles of GC runs that wait in the protect callback, see [`held_gc`].
+    type HeldRuns = tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>;
+
+    /// Returns a GC config with a long interval whose runs wait in the protect callback.
+    ///
+    /// Each run sends a release handle to the returned receiver, after its mark
+    /// and before its sweep. The run goes on when the test fires or drops it.
+    fn held_gc() -> (GcConfig, HeldRuns) {
+        let (runs_tx, runs) = tokio::sync::mpsc::channel(1);
+        let add_protected: ProtectCb = Arc::new(move |_live| {
+            let runs_tx = runs_tx.clone();
+            Box::pin(async move {
+                let (release, released) = tokio::sync::oneshot::channel();
+                if runs_tx.send(release).await.is_ok() {
+                    released.await.ok();
+                }
+                ProtectOutcome::Continue
+            })
+        });
+        let config = GcConfig {
+            add_protected: Some(add_protected),
+            ..long_interval_gc()
+        };
+        (config, runs)
+    }
+
+    fn mem_store_with_gc(config: GcConfig) -> Store {
+        crate::store::mem::MemStore::new_with_opts(crate::store::mem::Options {
+            gc_config: Some(config),
+        })
+        .into()
+    }
+
+    #[cfg(feature = "fs-store")]
+    async fn fs_store_with_gc(dir: &std::path::Path, config: GcConfig) -> TestResult<Store> {
+        use crate::store::fs::{options::Options, FsStore};
+        let options = Options {
+            gc: Some(config),
+            ..Options::new(dir)
+        };
+        Ok(FsStore::load_with_opts(dir.join("blobs.db"), options)
+            .await?
+            .into())
+    }
+
+    /// Fails a test that takes longer than 15 seconds, instead of hanging.
+    async fn in_time(test: impl std::future::Future<Output = TestResult>) -> TestResult {
+        tokio::time::timeout(Duration::from_secs(15), test).await?
+    }
+
+    /// Calls `run_gc` in a task.
+    fn spawn_gc(store: &Store) -> tokio::task::JoinHandle<crate::api::RequestResult<()>> {
+        let store = store.clone();
+        tokio::spawn(async move { store.run_gc().await })
+    }
+
+    /// Returns a `run_gc` call that the store queued.
+    ///
+    /// The store handles requests in order, so the `sync_db` call returns after
+    /// the store queued the `run_gc` call. The first poll sends the request, which
+    /// holds while the store's command channel has room, as in these tests.
+    async fn queued_gc(
+        store: &Store,
+    ) -> TestResult<Pin<Box<impl std::future::Future<Output = crate::api::RequestResult<()>>>>>
+    {
+        let gc_store = store.clone();
+        let mut call = Box::pin(async move { gc_store.run_gc().await });
+        assert!(poll_once(&mut call).await.is_none());
+        store.sync_db().await?;
+        Ok(call)
+    }
+
+    /// `run_gc` deletes a blob without tags before it returns, long before the interval.
+    async fn gc_now_deletes_untagged(store: &Store) -> TestResult {
+        let tag = store
+            .add_slice("untagged")
+            .with_named_tag("untagged")
+            .await?;
+        store.tags().delete("untagged").await?;
+        store.run_gc().await?;
+        assert!(!store.has(tag.hash).await?);
+        Ok(())
+    }
+
+    /// Calls that come during a run wait for the next run, and share it.
+    async fn gc_now_shares_a_run(store: &Store, runs: &mut HeldRuns) -> TestResult {
+        let first = spawn_gc(store);
+        let run = runs.recv().await.expect("gc task ended");
+        let mut calls = Vec::new();
+        for _ in 0..4 {
+            calls.push(queued_gc(store).await?);
+        }
+        drop(run);
+        first.await??;
+        let run = runs.recv().await.expect("gc task ended");
+        for call in &mut calls {
+            assert!(
+                poll_once(call).await.is_none(),
+                "a call ended with the run it came during"
+            );
+        }
+        drop(run);
+        for call in calls {
+            call.await?;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), runs.recv())
+                .await
+                .is_err(),
+            "a third run started"
+        );
+        Ok(())
+    }
+
+    /// A call during a run waits for the next run.
+    ///
+    /// The run in progress may have taken its roots before the caller's changes.
+    async fn gc_now_waits_for_next_run(store: &Store, runs: &mut HeldRuns) -> TestResult {
+        let tt = store.add_slice("dropped during a run").temp_tag().await?;
+        let hash = tt.hash();
+        let first = spawn_gc(store);
+        // The run holds its session, and the temp tag is one of its roots.
+        let run = runs.recv().await.expect("gc task ended");
+        drop(tt);
+        let mut second = queued_gc(store).await?;
+        drop(run);
+        first.await??;
+        assert!(store.has(hash).await?, "the first run deleted a root");
+        let run = runs.recv().await.expect("gc task ended");
+        assert!(poll_once(&mut second).await.is_none());
+        drop(run);
+        second.await?;
+        assert!(!store.has(hash).await?, "the second run kept the blob");
+        Ok(())
+    }
+
+    /// Without GC, `run_gc` fails at once with `Unsupported`.
+    async fn gc_now_without_gc(store: &Store) -> TestResult {
+        let res = store.run_gc().await;
+        assert!(
+            matches!(
+                &res,
+                Err(RequestError::Inner {
+                    source: crate::api::Error::Io(cause),
+                    ..
+                }) if cause.kind() == io::ErrorKind::Unsupported
+            ),
+            "{res:?}"
+        );
+        Ok(())
+    }
+
+    /// Shutdown does not wait for callers of `run_gc`, and their calls fail.
+    async fn gc_now_shutdown(store: &Store, runs: &mut HeldRuns) -> TestResult {
+        let first = spawn_gc(store);
+        let run = runs.recv().await.expect("gc task ended");
+        let second = queued_gc(store).await?;
+        store.shutdown().await?;
+        drop(run);
+        assert!(first.await?.is_err());
+        assert!(second.await.is_err());
+        assert!(store.run_gc().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gc_now_deletes_untagged_mem() -> TestResult {
+        in_time(gc_now_deletes_untagged(&mem_store_with_gc(
+            long_interval_gc(),
+        )))
+        .await
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "fs-store")]
+    async fn gc_now_deletes_untagged_fs() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = fs_store_with_gc(dir.path(), long_interval_gc()).await?;
+        in_time(gc_now_deletes_untagged(&store)).await
+    }
+
+    #[tokio::test]
+    async fn gc_now_shares_a_run_mem() -> TestResult {
+        let (config, mut runs) = held_gc();
+        in_time(gc_now_shares_a_run(&mem_store_with_gc(config), &mut runs)).await
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "fs-store")]
+    async fn gc_now_shares_a_run_fs() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (config, mut runs) = held_gc();
+        let store = fs_store_with_gc(dir.path(), config).await?;
+        in_time(gc_now_shares_a_run(&store, &mut runs)).await
+    }
+
+    #[tokio::test]
+    async fn gc_now_waits_for_next_run_mem() -> TestResult {
+        let (config, mut runs) = held_gc();
+        in_time(gc_now_waits_for_next_run(
+            &mem_store_with_gc(config),
+            &mut runs,
+        ))
+        .await
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "fs-store")]
+    async fn gc_now_waits_for_next_run_fs() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (config, mut runs) = held_gc();
+        let store = fs_store_with_gc(dir.path(), config).await?;
+        in_time(gc_now_waits_for_next_run(&store, &mut runs)).await
+    }
+
+    #[tokio::test]
+    async fn gc_now_without_gc_mem() -> TestResult {
+        in_time(gc_now_without_gc(&crate::store::mem::MemStore::new())).await?;
+        let store = crate::store::readonly_mem::ReadonlyMemStore::new([b"hello"]);
+        in_time(gc_now_without_gc(&store)).await
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "fs-store")]
+    async fn gc_now_without_gc_fs() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = crate::store::fs::FsStore::load(dir.path()).await?;
+        in_time(gc_now_without_gc(&store)).await
+    }
+
+    #[tokio::test]
+    async fn gc_now_shutdown_mem() -> TestResult {
+        let (config, mut runs) = held_gc();
+        in_time(gc_now_shutdown(&mem_store_with_gc(config), &mut runs)).await
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "fs-store")]
+    async fn gc_now_shutdown_fs() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (config, mut runs) = held_gc();
+        let store = fs_store_with_gc(dir.path(), config).await?;
+        in_time(gc_now_shutdown(&store, &mut runs)).await
+    }
+
+    /// Returns a GC config with a long interval whose first run aborts.
+    fn abort_first_gc() -> GcConfig {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let add_protected: ProtectCb = Arc::new(move |_live| {
+            let first = !aborted.swap(true, Ordering::SeqCst);
+            Box::pin(async move {
+                if first {
+                    ProtectOutcome::Abort
+                } else {
+                    ProtectOutcome::Continue
+                }
+            })
+        });
+        GcConfig {
+            add_protected: Some(add_protected),
+            ..long_interval_gc()
+        }
+    }
+
+    /// Returns a GC config with a long interval whose protect callback panics.
+    fn panicking_gc() -> GcConfig {
+        let add_protected: ProtectCb =
+            Arc::new(|_live| Box::pin(async { panic!("the protect callback panics") }));
+        GcConfig {
+            add_protected: Some(add_protected),
+            ..long_interval_gc()
+        }
+    }
+
+    /// An aborted run fails the call, and GC goes on with the next run.
+    async fn gc_now_reports_abort(store: &Store) -> TestResult {
+        let tag = store
+            .add_slice("untagged")
+            .with_named_tag("untagged")
+            .await?;
+        store.tags().delete("untagged").await?;
+        assert!(store.run_gc().await.is_err());
+        assert!(store.has(tag.hash).await?, "the aborted run swept");
+        store.run_gc().await?;
+        assert!(!store.has(tag.hash).await?);
+        Ok(())
+    }
+
+    /// When the GC task ends, also by a panic, calls fail instead of waiting.
+    async fn gc_now_fails_after_gc_task_panic(store: &Store) -> TestResult {
+        assert!(store.run_gc().await.is_err());
+        assert!(store.run_gc().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gc_now_reports_abort_mem() -> TestResult {
+        in_time(gc_now_reports_abort(&mem_store_with_gc(abort_first_gc()))).await
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "fs-store")]
+    async fn gc_now_reports_abort_fs() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = fs_store_with_gc(dir.path(), abort_first_gc()).await?;
+        in_time(gc_now_reports_abort(&store)).await
+    }
+
+    #[tokio::test]
+    async fn gc_now_fails_after_gc_task_panic_mem() -> TestResult {
+        in_time(gc_now_fails_after_gc_task_panic(&mem_store_with_gc(
+            panicking_gc(),
+        )))
+        .await
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "fs-store")]
+    async fn gc_now_fails_after_gc_task_panic_fs() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = fs_store_with_gc(dir.path(), panicking_gc()).await?;
+        in_time(gc_now_fails_after_gc_task_panic(&store)).await
     }
 }

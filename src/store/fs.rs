@@ -295,7 +295,7 @@ use crate::{
             },
             util::entity_manager::{self, ActiveEntityState},
         },
-        gc::run_gc,
+        gc::{request_gc, run_gc, GcRequests},
         util::{drain, BaoTreeSender, FixedSize, MemOrFile, ValueOrPoisioned},
         IROH_BLOCK_SIZE,
     },
@@ -681,6 +681,8 @@ struct Actor {
     // temp tags
     temp_tags: TempTags,
     gc: Option<GcSession>,
+    // Callers of `Store::run_gc`, shared with the gc task. None without gc.
+    gc_requests: Option<Arc<GcRequests>>,
     deferred: VecDeque<Deferred>,
     // waiters for idle state.
     idle_waiters: Vec<irpc::channel::oneshot::Sender<()>>,
@@ -899,6 +901,10 @@ impl Actor {
                 self.db().send(cmd.into()).await.ok();
             }
             Command::GcRun(cmd) => self.enter_gc(cmd).await,
+            Command::RunGc(cmd) => {
+                trace!("{cmd:?}");
+                request_gc(self.gc_requests.as_deref(), cmd.tx).await;
+            }
             Command::BlobStatus(cmd) => {
                 trace!("{cmd:?}");
                 self.db().send(cmd.into()).await.ok();
@@ -1398,6 +1404,7 @@ impl Actor {
             handles: EntityManagerState::new(slot_context, 1024, 32, 2),
             temp_tags: Default::default(),
             gc: None,
+            gc_requests: None,
             deferred: VecDeque::new(),
             idle_waiters: Vec::new(),
             _rt: RtWrapper(None),
@@ -2276,7 +2283,10 @@ impl FsStore {
         let (commands_tx, commands_rx) = tokio::sync::mpsc::channel(100);
         let gc_sender = commands_tx.downgrade();
         let (fs_commands_tx, fs_commands_rx) = tokio::sync::mpsc::channel(100);
-        let gc_config = options.gc.clone();
+        let gc = options
+            .gc
+            .clone()
+            .map(|config| (config, Arc::new(GcRequests::default())));
         let mut actor = handle
             .spawn(Actor::new(
                 db_path,
@@ -2288,14 +2298,15 @@ impl FsStore {
             .await
             .anyerr()??;
         actor._rt = rt;
+        actor.gc_requests = gc.as_ref().map(|(_, requests)| requests.clone());
         handle.spawn(actor.run());
         let store = FsStore {
             #[cfg(test)]
             threads,
             ..FsStore::new(commands_tx.into(), fs_commands_tx)
         };
-        if let Some(config) = gc_config {
-            handle.spawn(run_gc(gc_sender, config));
+        if let Some((config, requests)) = gc {
+            handle.spawn(run_gc(gc_sender, config, requests));
         }
         Ok(store)
     }

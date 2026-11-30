@@ -17,7 +17,7 @@ use std::{io, ops::Deref};
 use bao_tree::io::EncodeError;
 use iroh::Endpoint;
 use n0_error::{e, stack_error};
-use proto::{ShutdownRequest, SyncDbRequest};
+use proto::{RunGcRequest, ShutdownRequest, SyncDbRequest};
 use ref_cast::RefCast;
 use serde::{Deserialize, Serialize};
 use tags::Tags;
@@ -265,6 +265,61 @@ impl Store {
     pub async fn shutdown(&self) -> irpc::Result<()> {
         let msg = ShutdownRequest;
         self.client.rpc(msg).await?;
+        Ok(())
+    }
+
+    /// Runs garbage collection now and waits for it to finish.
+    ///
+    /// Returns once a GC run that started after this call has marked and swept.
+    /// Every blob that no tag, temp tag or protect callback reached at the time
+    /// of the call is then deleted. A run in progress does not count, because
+    /// it may have read the tags before your changes. If a run is in progress,
+    /// the call waits for the next run, which starts when the current one ends.
+    /// Concurrent calls share a run.
+    ///
+    /// GC also runs on its own every [`GcConfig::interval`], and the interval
+    /// starts again after each run. Call this when you need the space back at
+    /// once, for example after a cache dropped tags to stay below its limit.
+    /// Each run marks and sweeps the whole store, and tag changes wait while it
+    /// runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error of kind [`io::ErrorKind::Unsupported`], and starts no
+    /// run, if the store has no GC. Also returns an error if the run fails, if
+    /// the protect callback aborts it, or if the store shuts down before it
+    /// ends. After a failed run GC stops, and every later call fails. An
+    /// aborted run does not stop GC.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use iroh_blobs::store::{
+    ///     mem::{MemStore, Options},
+    ///     GcConfig,
+    /// };
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> n0_error::Result<()> {
+    /// let store = MemStore::new_with_opts(Options {
+    ///     gc_config: Some(GcConfig {
+    ///         interval: Duration::from_secs(300),
+    ///         add_protected: None,
+    ///     }),
+    /// });
+    /// let tag = store.add_slice(b"hello").with_named_tag("greeting").await?;
+    /// store.tags().delete("greeting").await?;
+    /// store.run_gc().await?;
+    /// assert!(!store.has(tag.hash).await?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`GcConfig::interval`]: crate::store::GcConfig::interval
+    pub async fn run_gc(&self) -> RequestResult<()> {
+        self.client.rpc(RunGcRequest).await??;
         Ok(())
     }
 

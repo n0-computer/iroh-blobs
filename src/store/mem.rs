@@ -63,7 +63,7 @@ use crate::{
     },
     protocol::ChunkRangesExt,
     store::{
-        gc::{run_gc, GcConfig},
+        gc::{request_gc, run_gc, GcConfig, GcRequests},
         util::{SizeInfo, SparseMemFile, Tag},
         IROH_BLOCK_SIZE,
     },
@@ -124,6 +124,9 @@ impl MemStore {
     pub fn new_with_opts(opts: Options) -> Self {
         let (sender, receiver) = tokio::sync::mpsc::channel(32);
         let gc_sender = sender.downgrade();
+        let gc = opts
+            .gc_config
+            .map(|config| (config, Arc::new(GcRequests::default())));
         let (gc_delete_tx, gc_delete_rx) = tokio::sync::mpsc::channel(1);
         n0_future::task::spawn(
             Actor {
@@ -139,6 +142,7 @@ impl MemStore {
                 gc: None,
                 gc_delete_tx,
                 gc_delete_rx,
+                gc_requests: gc.as_ref().map(|(_, requests)| requests.clone()),
                 deferred: VecDeque::new(),
             }
             .run(),
@@ -147,8 +151,8 @@ impl MemStore {
         let store = Self {
             client: sender.into(),
         };
-        if let Some(gc_config) = opts.gc_config {
-            n0_future::task::spawn(run_gc(gc_sender, gc_config));
+        if let Some((config, requests)) = gc {
+            n0_future::task::spawn(run_gc(gc_sender, config, requests));
         }
 
         store
@@ -181,6 +185,8 @@ struct Actor {
     // sender is cloned into each session task.
     gc_delete_tx: tokio::sync::mpsc::Sender<GcDelete>,
     gc_delete_rx: tokio::sync::mpsc::Receiver<GcDelete>,
+    // Callers of `Store::run_gc`, shared with the gc task. None without gc.
+    gc_requests: Option<Arc<GcRequests>>,
     deferred: VecDeque<Deferred>,
     // idle waiters
     idle_waiters: Vec<irpc::channel::oneshot::Sender<()>>,
@@ -450,6 +456,10 @@ impl Actor {
                 trace!("{cmd:?}");
                 let (id, scope) = self.temp_tags.create_scope();
                 self.spawn(handle_batch(cmd, id, scope));
+            }
+            Command::RunGc(cmd) => {
+                trace!("{cmd:?}");
+                request_gc(self.gc_requests.as_deref(), cmd.tx).await;
             }
             Command::GcRun(cmd) => {
                 self.temp_tags.start_gc_run();
