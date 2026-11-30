@@ -795,8 +795,10 @@ async fn export_ranges_impl(
             ));
         }
         let mut offset = range.start;
-        loop {
-            let end: u64 = (offset + EXPORT_RANGES_ITEM_SIZE).min(range.end);
+        while offset < range.end {
+            let end: u64 = offset
+                .saturating_add(EXPORT_RANGES_ITEM_SIZE)
+                .min(range.end);
             let size = (end - offset) as usize;
             tx.send(
                 Leaf {
@@ -807,9 +809,6 @@ async fn export_ranges_impl(
             )
             .await?;
             offset = end;
-            if offset >= range.end {
-                break;
-            }
         }
     }
     Ok(())
