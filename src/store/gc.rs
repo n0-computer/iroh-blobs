@@ -283,6 +283,22 @@ pub async fn gc_run_once(
     Ok(GcOutcome::Swept)
 }
 
+/// Runs one GC run now, with the protect callback of `config`.
+///
+/// This is the body of `collect_garbage` of the local stores.
+pub(crate) async fn collect_garbage(
+    store: &Store,
+    config: Option<&GcConfig>,
+) -> crate::api::Result<()> {
+    let protect = config.and_then(|config| config.add_protected.as_ref());
+    match gc_run_once(store, &mut HashSet::new(), protect).await? {
+        GcOutcome::Swept => Ok(()),
+        GcOutcome::Aborted => Err(crate::api::Error::other(
+            "gc run aborted by the protect callback",
+        )),
+    }
+}
+
 /// Runs garbage collection in a loop until the store is gone.
 ///
 /// This holds only a weak sender, so it does not keep the store alive. Once all
@@ -1238,5 +1254,108 @@ mod tests {
             }) if cause.kind() == io::ErrorKind::NotFound
         ));
         Ok(())
+    }
+
+    /// A local store that can run GC now.
+    trait CollectGarbage: std::ops::Deref<Target = Store> {
+        async fn collect(&self) -> crate::api::Result<()>;
+    }
+
+    impl CollectGarbage for crate::store::mem::MemStore {
+        async fn collect(&self) -> crate::api::Result<()> {
+            self.collect_garbage().await
+        }
+    }
+
+    #[cfg(feature = "fs-store")]
+    impl CollectGarbage for crate::store::fs::FsStore {
+        async fn collect(&self) -> crate::api::Result<()> {
+            self.collect_garbage().await
+        }
+    }
+
+    fn mem_store(gc: Option<GcConfig>) -> crate::store::mem::MemStore {
+        crate::store::mem::MemStore::new_with_opts(crate::store::mem::Options { gc_config: gc })
+    }
+
+    #[cfg(feature = "fs-store")]
+    async fn fs_store(
+        dir: &std::path::Path,
+        gc: Option<GcConfig>,
+    ) -> TestResult<crate::store::fs::FsStore> {
+        use crate::store::fs::{options::Options, FsStore};
+        let options = Options {
+            gc,
+            ..Options::new(dir)
+        };
+        Ok(FsStore::load_with_opts(dir.join("blobs.db"), options).await?)
+    }
+
+    /// GC config with a protect callback that keeps `hash`, or aborts.
+    fn protecting_gc(hash: Hash, outcome: fn() -> ProtectOutcome) -> GcConfig {
+        let protect: ProtectCb = Arc::new(move |live| {
+            Box::pin(async move {
+                live.insert(hash);
+                outcome()
+            })
+        });
+        GcConfig {
+            add_protected: Some(protect),
+            ..long_interval_gc()
+        }
+    }
+
+    /// `collect_garbage` deletes a blob without tags, and keeps a tagged one.
+    async fn collect_garbage_deletes_untagged(store: &impl CollectGarbage) -> TestResult {
+        let kept = store.add_slice(b"kept").with_named_tag("kept").await?.hash;
+        let untagged = store.add_slice(b"untagged").temp_tag().await?.hash();
+        store.collect().await?;
+        assert!(store.has(kept).await?);
+        assert!(!store.has(untagged).await?);
+        Ok(())
+    }
+
+    /// `collect_garbage` keeps what the configured protect callback adds.
+    async fn collect_garbage_protects(store: &impl CollectGarbage) -> TestResult {
+        let protected = store.add_slice(b"protected").temp_tag().await?.hash();
+        let untagged = store.add_slice(b"untagged").temp_tag().await?.hash();
+        store.collect().await?;
+        assert!(store.has(protected).await?);
+        assert!(!store.has(untagged).await?);
+        Ok(())
+    }
+
+    /// `collect_garbage` fails, and deletes nothing, if the callback aborts.
+    async fn collect_garbage_aborted(store: &impl CollectGarbage) -> TestResult {
+        let untagged = store.add_slice(b"untagged").temp_tag().await?.hash();
+        assert!(store.collect().await.is_err());
+        assert!(store.has(untagged).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_garbage_mem() -> TestResult {
+        let protected = Hash::new(b"protected");
+        collect_garbage_deletes_untagged(&mem_store(None)).await?;
+        collect_garbage_deletes_untagged(&mem_store(Some(long_interval_gc()))).await?;
+        let gc = protecting_gc(protected, || ProtectOutcome::Continue);
+        collect_garbage_protects(&mem_store(Some(gc))).await?;
+        let gc = protecting_gc(protected, || ProtectOutcome::Abort);
+        collect_garbage_aborted(&mem_store(Some(gc))).await
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "fs-store")]
+    async fn collect_garbage_fs() -> TestResult {
+        let protected = Hash::new(b"protected");
+        let dir = tempfile::tempdir()?;
+        let store = fs_store(&dir.path().join("off"), None).await?;
+        collect_garbage_deletes_untagged(&store).await?;
+        let store = fs_store(&dir.path().join("on"), Some(long_interval_gc())).await?;
+        collect_garbage_deletes_untagged(&store).await?;
+        let gc = protecting_gc(protected, || ProtectOutcome::Continue);
+        collect_garbage_protects(&fs_store(&dir.path().join("protect"), Some(gc)).await?).await?;
+        let gc = protecting_gc(protected, || ProtectOutcome::Abort);
+        collect_garbage_aborted(&fs_store(&dir.path().join("abort"), Some(gc)).await?).await
     }
 }

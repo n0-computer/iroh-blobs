@@ -295,7 +295,7 @@ use crate::{
             },
             util::entity_manager::{self, ActiveEntityState},
         },
-        gc::run_gc,
+        gc::{self, run_gc, GcConfig},
         util::{drain, BaoTreeSender, FixedSize, MemOrFile, ValueOrPoisioned},
         IROH_BLOCK_SIZE,
     },
@@ -2290,6 +2290,7 @@ impl FsStore {
         actor._rt = rt;
         handle.spawn(actor.run());
         let store = FsStore {
+            gc: gc_config.clone(),
             #[cfg(test)]
             threads,
             ..FsStore::new(commands_tx.into(), fs_commands_tx)
@@ -2314,6 +2315,8 @@ impl FsStore {
 pub struct FsStore {
     sender: ApiClient,
     db: tokio::sync::mpsc::Sender<InternalCommand>,
+    /// The GC configuration, for [`FsStore::collect_garbage`].
+    gc: Option<GcConfig>,
     #[cfg(test)]
     threads: Arc<AtomicU64>,
 }
@@ -2346,9 +2349,31 @@ impl FsStore {
         Self {
             sender: sender.into(),
             db,
+            gc: None,
             #[cfg(test)]
             threads: Default::default(),
         }
+    }
+
+    /// Runs garbage collection now, and returns once it has swept.
+    ///
+    /// The run starts after this call, so it sees every tag change made before
+    /// it. It deletes every blob that no tag or temp tag reaches, and that the
+    /// protect callback of [`GcConfig::add_protected`] from the options of this
+    /// store does not keep. It also works when periodic GC is off.
+    ///
+    /// Each call is a run of its own. Concurrent calls and a periodic run in
+    /// progress do not share it, but run one after the other. Each run marks
+    /// and sweeps the whole store, and tag changes wait while it runs.
+    ///
+    /// Only the store itself has this call. A [`Store`] client, also over rpc,
+    /// cannot start a run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the run fails, or if the protect callback aborts it.
+    pub async fn collect_garbage(&self) -> api::Result<()> {
+        gc::collect_garbage(self, self.gc.as_ref()).await
     }
 
     pub async fn dump(&self) -> Result<()> {
