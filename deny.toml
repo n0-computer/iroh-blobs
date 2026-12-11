@@ -2,7 +2,6 @@
 yanked = "deny"
 ignore = [
     "RUSTSEC-2024-0370", # unmaintained: proc-macro-error, pulled in transitively
-    "RUSTSEC-2024-0436", # unmaintained: paste, pulled in transitively
     "RUSTSEC-2023-0089", # unmaintained: atomic-polyfill, pulled in transitively
     "RUSTSEC-2026-0543", # unmaintained: chrono, used directly and via netwatch, wmi
 ]
@@ -24,7 +23,6 @@ allow = [
     "ISC",
     "MIT",
     "Zlib",
-    "MPL-2.0",
     "Unicode-3.0",
     "Unlicense",
     "CDLA-Permissive-2.0",
