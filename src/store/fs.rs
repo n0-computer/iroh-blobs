@@ -2254,6 +2254,9 @@ impl FsStore {
                 )
             })
             .enable_time();
+        if let Some(n) = options.worker_threads {
+            builder.worker_threads(n.get());
+        }
         // Counts the live threads of the store runtime, so that
         // `test_load_drop_concurrent` can check that they exit after the store
         // is dropped. `Runtime::metrics` only has this with `tokio_unstable`.
@@ -2373,6 +2376,7 @@ pub mod tests {
     use core::panic;
     use std::{
         collections::{HashMap, HashSet},
+        num::NonZeroUsize,
         time::Duration,
     };
 
@@ -3609,6 +3613,24 @@ pub mod tests {
         let _store = FsStore::load(&root).await?;
         let res = tokio::time::timeout(Duration::from_secs(10), FsStore::load(&root)).await?;
         assert!(res.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_worker_threads() -> TestResult<()> {
+        let testdir = tempfile::tempdir()?;
+        let mut options = Options::new(testdir.path());
+        options.worker_threads = NonZeroUsize::new(2);
+        let store = FsStore::load_with_opts(testdir.path().join("blobs.db"), options).await?;
+        store.add_bytes(vec![0u8; 100]).await?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while store.threads.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(store.threads.load(Ordering::SeqCst), 2);
         Ok(())
     }
 
