@@ -1,5 +1,8 @@
 //! Options for configuring the file store.
-use std::path::{Path, PathBuf};
+use std::{
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+};
 
 use n0_future::time::Duration;
 
@@ -153,6 +156,8 @@ pub struct Options {
     pub gc: Option<GcConfig>,
     /// What kind of crash the store stays consistent through.
     pub crash_consistency: CrashConsistency,
+    /// Number of worker threads of the store's runtime, or one per core if `None`.
+    pub worker_threads: Option<NonZeroUsize>,
 }
 
 impl Options {
@@ -164,6 +169,7 @@ impl Options {
             batch: BatchOptions::default(),
             gc: None,
             crash_consistency: CrashConsistency::default(),
+            worker_threads: None,
         }
     }
 
