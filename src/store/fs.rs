@@ -1371,6 +1371,7 @@ impl Actor {
         let paths = Arc::new(options.path.clone());
         let db_actor = meta::Actor::new(
             db_path,
+            options.meta_cache_size,
             db_recv,
             unreferenced_send,
             paths,
@@ -2592,6 +2593,29 @@ pub mod tests {
             store.import_bao_bytes(hash, ranges, bao).await?;
             task.await??;
         }
+        Ok(())
+    }
+
+    /// Open a store with a custom meta cache size and exercise a write/read round-trip.
+    ///
+    /// redb does not expose the configured cache size publicly, so this is a
+    /// smoke/regression test that the option is accepted and the store works,
+    /// not a direct assertion that redb applied the value.
+    #[tokio::test]
+    async fn test_meta_cache_size() -> TestResult<()> {
+        let testdir = tempfile::tempdir()?;
+        let db_dir = testdir.path().join("db");
+        let mut options = Options::new(&db_dir);
+        options.meta_cache_size = Some(8 * 1024 * 1024);
+        let store: crate::api::Store = FsStore::load_with_opts(db_dir.join("blobs.db"), options)
+            .await?
+            .into();
+        let expected = b"hello".to_vec();
+        let expected_hash = Hash::new(&expected);
+        let tt = store.add_bytes(expected.clone()).await?;
+        assert_eq!(expected_hash, tt.hash);
+        let actual = store.get_bytes(expected_hash).await?;
+        assert_eq!(&expected, &actual);
         Ok(())
     }
 
