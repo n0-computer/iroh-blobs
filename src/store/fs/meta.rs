@@ -1076,6 +1076,12 @@ fn report(recovered: &recovery::Recovered) {
             recovered.external
         );
     }
+    if recovered.external_outboard_invalid > 0 {
+        warn!(
+            "{} entries with external data had missing or truncated owned outboards and were removed from metadata",
+            recovered.external_outboard_invalid
+        );
+    }
 }
 
 /// Convert a redb StorageError into an api::Error
@@ -1345,6 +1351,85 @@ mod tests {
         store.shutdown().await?;
         drop(store);
         assert_eq!(recorded_run(&dir.path().join("blobs.db"))?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn after_an_os_crash_external_entries_with_damaged_outboards_are_dropped(
+    ) -> testresult::TestResult<()> {
+        use crate::{
+            api::blobs::{AddPathOptions, BlobStatus, ImportMode},
+            BlobFormat,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let ext_dir = tempfile::tempdir()?;
+        let paths = PathOptions::new(dir.path());
+        let payload = |seed: u8| {
+            (0..5_000_000usize)
+                .map(|i| seed ^ (i as u8))
+                .collect::<Vec<_>>()
+        };
+
+        let intact_path = ext_dir.path().join("intact.bin");
+        let missing_ob_path = ext_dir.path().join("missing-outboard.bin");
+        let truncated_ob_path = ext_dir.path().join("truncated-outboard.bin");
+        std::fs::write(&intact_path, payload(1))?;
+        std::fs::write(&missing_ob_path, payload(2))?;
+        std::fs::write(&truncated_ob_path, payload(3))?;
+
+        let store = open(dir.path(), CrashConsistency::ProcessCrash).await?;
+        let add_ref = |path: std::path::PathBuf| AddPathOptions {
+            path,
+            format: BlobFormat::Raw,
+            mode: ImportMode::TryReference,
+        };
+        let intact_hash = store
+            .add_path_with_opts(add_ref(intact_path.clone()))
+            .await?
+            .hash;
+        let missing_hash = store
+            .add_path_with_opts(add_ref(missing_ob_path.clone()))
+            .await?
+            .hash;
+        let truncated_hash = store
+            .add_path_with_opts(add_ref(truncated_ob_path.clone()))
+            .await?
+            .hash;
+        store.shutdown().await?;
+        drop(store);
+
+        // Simulate an OS crash that lost or truncated the owned `.obao4` outboards.
+        set_run(
+            &dir.path().join("blobs.db"),
+            &a_run(Some("another boot"), false),
+        )?;
+        std::fs::remove_file(paths.outboard_path(&missing_hash))?;
+        std::fs::File::create(paths.outboard_path(&truncated_hash))?;
+
+        let store = open(dir.path(), CrashConsistency::ProcessCrash).await?;
+        assert!(matches!(
+            store.status(intact_hash).await?,
+            BlobStatus::Complete { size: 5_000_000 }
+        ));
+        assert!(matches!(
+            store.status(missing_hash).await?,
+            BlobStatus::NotFound
+        ));
+        assert!(matches!(
+            store.status(truncated_hash).await?,
+            BlobStatus::NotFound
+        ));
+        assert!(!paths.outboard_path(&truncated_hash).exists());
+        // External source files remain untouched and can be cleanly re-imported.
+        assert!(missing_ob_path.exists());
+        assert!(truncated_ob_path.exists());
+        let reimported = store
+            .add_path_with_opts(add_ref(missing_ob_path))
+            .await?
+            .hash;
+        assert_eq!(reimported, missing_hash);
+        store.shutdown().await?;
         Ok(())
     }
 
