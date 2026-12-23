@@ -17,7 +17,7 @@ use bytes::Bytes;
 use n0_error::StdResultExt;
 use redb::ReadableTable;
 
-use super::{tables::Tables, ActorError};
+use super::{raw_outboard_size, tables::Tables, ActorError};
 use crate::{
     store::{
         fs::{
@@ -36,8 +36,12 @@ pub(super) struct Recovered {
     pub complete: usize,
     /// Partial entries, whose bitfield is rebuilt when they are loaded.
     pub partial: usize,
-    /// Complete entries with external data, left as they are since the data is not ours.
+    /// Complete entries with external data whose owned outboard (if any) is intact.
     pub external: usize,
+    /// Complete entries with external data whose owned `.obao4` outboard was missing or truncated
+    /// after an unclean shutdown, removed from metadata so the untouched external file can be
+    /// cleanly re-imported.
+    pub external_outboard_invalid: usize,
 }
 
 /// Makes every entry with owned files verify itself against its files when it is next loaded.
@@ -63,6 +67,28 @@ pub(super) fn recover(
                 data_location: DataLocation::Inline(()),
                 outboard_location: OutboardLocation::Inline(()) | OutboardLocation::NotNeeded,
             } => {}
+            EntryState::Complete {
+                data_location: DataLocation::External(_, size),
+                outboard_location: OutboardLocation::Owned,
+            } => {
+                // Verify that the store-owned `.obao4` outboard for an external file survived
+                // the power loss; if missing or truncated, drop the stale Complete record and
+                // remove any truncated outboard so the untouched external file can be cleanly
+                // re-imported.
+                let expected = raw_outboard_size(size);
+                let outboard_path = paths.outboard_path(&hash);
+                let outboard_ok = fs::metadata(&outboard_path)
+                    .map(|meta| meta.len() >= expected)
+                    .unwrap_or(false);
+                if outboard_ok {
+                    res.external += 1;
+                } else {
+                    tables.blobs.remove(hash)?;
+                    remove_if_exists(&outboard_path)
+                        .std_context("removing a damaged external outboard")?;
+                    res.external_outboard_invalid += 1;
+                }
+            }
             EntryState::Complete {
                 data_location: DataLocation::External(..),
                 ..
